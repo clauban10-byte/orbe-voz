@@ -51,6 +51,7 @@ export const PALETAS: Record<EstadoOrbe, { p: RGB; s: RGB; giro: number }> = {
   pensando: { p: [214, 150, 255], s: [90, 200, 255], giro: 0.32 },
   hablando: { p: [0, 255, 136], s: [0, 153, 255], giro: 0.12 },
   listo: { p: [255, 225, 120], s: [0, 240, 255], giro: 0.1 },
+  error: { p: [255, 59, 74], s: [122, 0, 16], giro: 0.16 },
 }
 
 // Color y energía actuales: se acercan al estado de forma suave en cada cuadro.
@@ -72,7 +73,7 @@ export function avanzarAnimacion(est: EstadoOrbe, t: number) {
   }
   const objetivo =
     est === 'hablando' ? 0.45 + 0.55 * Math.abs(Math.sin(t * 0.55) * Math.sin(t * 0.19 + 1))
-    : est === 'pensando' ? 0.4 : est === 'listo' ? latido() : 0.1
+    : est === 'pensando' ? 0.4 : est === 'listo' ? latido() : est === 'error' ? 0.7 : 0.1
   vivo.energia += (objetivo - vivo.energia) * (est === 'listo' ? 0.6 : 0.3)
   vivo.rotY += pal.giro
   vivo.rotX += pal.giro * 0.35
@@ -86,7 +87,7 @@ export type Tramo = { texto: string; color: string }
 
 // Un cuadro del orbe en braille, coloreado por capas como en la ventana:
 // cara trasera tenue, cara delantera brillante, partículas secundarias y anillos orbitales.
-export function dibujarOrbe(est: EstadoOrbe, t: number, cols: number, filas: number): Tramo[][] {
+export function dibujarOrbe(est: EstadoOrbe, t: number, cols: number, filas: number, glitch = false): Tramo[][] {
   const anchoPx = cols * 2
   const altoPx = filas * 4
   const bits = new Array<number>(cols * filas).fill(0)
@@ -125,6 +126,32 @@ export function dibujarOrbe(est: EstadoOrbe, t: number, cols: number, filas: num
     for (let k = 0; k <= pasos; k++) {
       const ang = ini + (largo * k) / pasos
       marcar(Math.round(anchoPx / 2 + Math.cos(ang) * rr), Math.round(altoPx / 2 + Math.sin(ang) * rr * (0.94 - a * 0.04)), 4)
+    }
+  }
+  // Efecto "glitch" del error: algunas filas se corren de lado y algunas columnas hacia arriba o abajo.
+  if (glitch) {
+    for (let f = 0; f < filas; f++) {
+      if (Math.random() > 0.3) continue
+      const d = Math.floor(Math.random() * 7) - 3
+      if (d === 0) continue
+      const bf = bits.slice(f * cols, (f + 1) * cols)
+      const cf = capa.slice(f * cols, (f + 1) * cols)
+      for (let c = 0; c < cols; c++) {
+        const o = (((c - d) % cols) + cols) % cols
+        bits[f * cols + c] = bf[o] ?? 0
+        capa[f * cols + c] = cf[o] ?? 0
+      }
+    }
+    for (let k = 0; k < Math.max(2, Math.round(cols / 10)); k++) {
+      const c = Math.floor(Math.random() * cols)
+      const d = Math.random() < 0.5 ? -1 : 1
+      const bc = Array.from({ length: filas }, (_, f) => bits[f * cols + c] ?? 0)
+      const cc = Array.from({ length: filas }, (_, f) => capa[f * cols + c] ?? 0)
+      for (let f = 0; f < filas; f++) {
+        const o = (((f - d) % filas) + filas) % filas
+        bits[f * cols + c] = bc[o] ?? 0
+        capa[f * cols + c] = cc[o] ?? 0
+      }
     }
   }
   const colores = ['', hex(vivo.p, 0.45), hex(vivo.s, 1.1), hex(vivo.p, 0.85 + e * 0.3), hex(vivo.s, 0.9 + e * 0.3)]
@@ -198,6 +225,18 @@ let hablandoHasta = 0
 // El destello de "listo" dura 3,5 s y luego vuelve a reposo.
 let listoHasta = 0
 let vozPiper = 0
+// Estado "de fondo": el que se mostraría si no hubiera un error en curso.
+let fondo: EstadoOrbe = 'reposo'
+let fondoAudio: { wav: string; inicio: number } | undefined
+// El error tapa todo durante 1,8 s; los primeros 300 ms llevan efecto glitch.
+const DURACION_ERROR = 1800
+const DURACION_GLITCH = 300
+let errorInicio = 0
+let errorHasta = 0
+// Verdadero entre turn.start y turn.complete del hilo principal.
+let turnoEnCurso = false
+// Resultados de herramientas con error que ya se marcaron (por tool_use_id).
+const erroresVistos = new Set<string>()
 
 // Reproduce el WAV y se detiene si aparece el archivo de parada (así se puede cortar).
 const SCRIPT_REPRODUCIR =
@@ -239,16 +278,67 @@ async function pararVoz($: EngineInterface) {
   try { await $.fs.write(archivoParar(), '1') } catch { /* sin ventana */ }
 }
 
-// Cambia el estado en el panel y en la ventana (estado.json lo lee el servidor local).
-// `audio` le dice a la ventana qué WAV está sonando y desde cuándo, para que el orbe
-// lata con la voz real (la ventana lo analiza, no lo reproduce).
-async function ponerEstado($: EngineInterface, est: EstadoOrbe, audio?: { wav: string; inicio: number }) {
+// Escribe el estado visible en el panel y en la ventana (estado.json lo lee el servidor local).
+async function publicarEstado($: EngineInterface, est: EstadoOrbe, audio?: { wav: string; inicio: number }) {
   await update($, estado, () => est)
-  if (est === 'listo') listoHasta = Date.now() + 3500
   try {
     await $.fs.write(`${DIR_VENTANA}/estado.json`, JSON.stringify({ estado: est, t: Date.now(), ...audio }))
   } catch {
     // Sin ventana abierta o sin permiso de escritura: el panel sigue funcionando.
+  }
+}
+
+// Cambia el estado en el panel y en la ventana. `audio` le dice a la ventana qué WAV
+// está sonando y desde cuándo, para que el orbe lata con la voz real (la ventana lo
+// analiza, no lo reproduce). Mientras dure un error, los demás estados solo se guardan
+// como estado de fondo y se muestran cuando el error vence.
+async function ponerEstado($: EngineInterface, est: EstadoOrbe, audio?: { wav: string; inicio: number }) {
+  if (est === 'error') {
+    errorInicio = Date.now()
+    errorHasta = errorInicio + DURACION_ERROR
+    await publicarEstado($, 'error')
+    return
+  }
+  fondo = est
+  fondoAudio = audio
+  if (est === 'listo') listoHasta = Date.now() + 3500
+  if (errorHasta > Date.now()) return
+  await publicarEstado($, est, audio)
+}
+
+// Al vencer el error vuelve el estado que corresponde: hablando si la voz sigue,
+// pensando si el turno sigue en curso, y si no, reposo (o listo si aún dura su destello).
+async function terminarError($: EngineInterface) {
+  errorHasta = 0
+  const ahora = Date.now()
+  if (fondo === 'hablando' && hablandoHasta > ahora) return publicarEstado($, 'hablando', fondoAudio)
+  if (turnoEnCurso) {
+    fondo = 'pensando'
+    return publicarEstado($, 'pensando')
+  }
+  if (fondo === 'listo' && listoHasta > ahora) return publicarEstado($, 'listo')
+  fondo = 'reposo'
+  return publicarEstado($, 'reposo')
+}
+
+// Busca en los últimos mensajes resultados de herramientas con error aún no marcados.
+async function revisarErrores($: EngineInterface) {
+  try {
+    const mensajes = await $.session.messages({ last: 2 })
+    if ('deny' in mensajes) return
+    let nuevo = false
+    for (const m of mensajes) {
+      for (const r of m.toolResults ?? []) {
+        if (r.isError && !erroresVistos.has(r.tool_use_id)) {
+          erroresVistos.add(r.tool_use_id)
+          nuevo = true
+        }
+      }
+    }
+    if (erroresVistos.size > 500) erroresVistos.clear()
+    if (nuevo) await ponerEstado($, 'error')
+  } catch {
+    // Sin acceso al historial: no se marca el error.
   }
 }
 
@@ -261,6 +351,7 @@ async function hablar($: EngineInterface, texto: string) {
   // Estimación generosa: ~85 ms por carácter leído + 4 s para generar el audio.
   hablandoHasta = Date.now() + 4000 + texto.length * 85
   await ponerEstado($, 'hablando')
+  let fallo = false
   try {
     if (await hablarConPiper($, texto, control)) return
     await $.audio.speak(texto, { voice: vozEspanol, signal: control.signal })
@@ -277,13 +368,15 @@ async function hablar($: EngineInterface, texto: string) {
           { env: { ORBE_TEXTO: texto, ORBE_VOZ: vozEspanol ?? '' }, timeoutMs: 180000 },
         )
       } catch {
-        // Sin voz disponible: el orbe solo vuelve a reposo.
+        // Sin voz disponible: se avisa con el estado de error (si no fue una parada).
+        fallo = !control.signal.aborted
       }
     }
   } finally {
     if (detener === control) {
       hablandoHasta = 0
       await ponerEstado($, control.signal.aborted ? 'reposo' : 'listo')
+      if (fallo) await ponerEstado($, 'error')
     }
   }
 }
@@ -302,10 +395,22 @@ async function abrirFlotante($: EngineInterface) {
   )
 }
 
+// Regla que el orbe suma al prompt de sistema mientras está cargado.
+const REGLA_ACLARAR =
+  'Regla del orbe de voz: el usuario suele dictar por voz y el dictado puede cambiar palabras. Si no entiendes con claridad lo que pidió, o una palabra parece mal transcrita, no supongas: pregúntale de nuevo, en corto, qué quiso decir. Si sí lo entendiste pero la acción es importante, difícil de deshacer o admite más de una lectura, repítele en una frase lo que entendiste y pide que lo confirme antes de actuar. Para tareas simples y claras, actúa sin pedir confirmación.'
+
 export const register: Register = on => {
+  on('prompt.compose', async ($, e, next) => {
+    const r = await next(e)
+    if (!('sections' in r)) return r
+    return { ...r, sections: [...r.sections, { id: 'orbe-voz:aclarar', scope: 'session', text: REGLA_ACLARAR }] }
+  })
+
   on('session.start', async ($, e, next) => {
     DIR_VENTANA = `${$.plugin.root.replace(/\\/g, '/')}/ventana`
     // Tras una recarga del mod una lectura pudo quedar cortada: se parte en reposo.
+    turnoEnCurso = false
+    errorHasta = 0
     await ponerEstado($, 'reposo')
     void abrirFlotante($).catch(() => undefined)
     await $.command.register({ name: 'orbe', description: 'Abre el panel con la esfera de voz' })
@@ -314,18 +419,20 @@ export const register: Register = on => {
     await $.command.register({ name: 'voz', description: 'Activa o desactiva la lectura en voz alta de las respuestas' })
     await $.command.register({ name: 'voz-modelo', description: 'Cambia a la siguiente voz de Piper instalada en C:/piper/voces' })
     await $.command.register({ name: 'repetir', description: 'Vuelve a leer en voz alta la última respuesta' })
-    void $.ui.open({ id: PANEL, title: 'Orbe' })
+    // El panel de la consola ya no se abre solo: es opcional (/orbe).
     // ~25 cuadros por segundo en la terminal (la ventana del navegador va a 60).
     $.clock.every(40, async () => {
       const n = await update($, cuadro, v => (v + 1) % 100000)
       avanzarAnimacion(await read($, estado), n)
-      if (Date.now() > hablandoHasta && (await read($, estado)) === 'hablando') {
+      const ahora = Date.now()
+      if (errorHasta && ahora > errorHasta) await terminarError($)
+      if (fondo === 'hablando' && hablandoHasta && ahora > hablandoHasta) {
         hablandoHasta = 0
         await ponerEstado($, 'reposo')
       }
-      if (listoHasta && Date.now() > listoHasta) {
+      if (listoHasta && ahora > listoHasta) {
         listoHasta = 0
-        if ((await read($, estado)) === 'listo') await ponerEstado($, 'reposo')
+        if (fondo === 'listo') await ponerEstado($, 'reposo')
       }
     })
     // Voces de Piper disponibles y la elegida la última vez.
@@ -422,15 +529,29 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     if (!e.agentId) {
+      turnoEnCurso = true
       await pararVoz($)
       await ponerEstado($, 'pensando')
     }
     return next(e)
   })
 
+  // Cada paso del modelo con index > 0 viene después de resultados de herramientas:
+  // se revisan en segundo plano (sin esperar) por si alguna falló.
+  on('turn.step', async function* ($, e, next) {
+    if (!e.agentId && e.index > 0) void revisarErrores($)
+    return yield* next(e)
+  })
+
   on('turn.complete', async ($, e, next) => {
     const resultado = await next(e)
     if (e.agentId) return resultado
+    turnoEnCurso = false
+    if (e.reason === 'error') {
+      await ponerEstado($, 'reposo')
+      await ponerEstado($, 'error')
+      return resultado
+    }
     const texto = e.reason === 'answer' && !e.isAborted ? textoParaLeer(e.answer) : ''
     if (texto) await update($, ultimo, () => texto)
     if (texto && (await read($, vozActiva))) void hablar($, texto)
@@ -447,10 +568,10 @@ export const register: Register = on => {
     const cols = Math.max(20, Math.min(60, (e.viewport?.columns ?? 44) - 4))
     const filas = Math.max(9, Math.min(24, Math.round(cols * 0.42), (e.viewport?.rows ?? 26) - 5))
     const color = hex(vivo.p, 1)
-    const etiqueta = est === 'pensando' ? ' PENSANDO ' : est === 'hablando' ? ' HABLANDO ' : est === 'listo' ? ' LISTO ' : ' EN REPOSO '
+    const etiqueta = est === 'error' ? ' ERROR ' : est === 'pensando' ? ' PENSANDO ' : est === 'hablando' ? ' HABLANDO ' : est === 'listo' ? ' LISTO ' : ' EN REPOSO '
     return (
       <Box flexDirection="column" alignItems="center">
-        {dibujarOrbe(est, t, cols, filas).map(tramos => (
+        {dibujarOrbe(est, t, cols, filas, est === 'error' && Date.now() - errorInicio < DURACION_GLITCH).map(tramos => (
           <Text>
             {tramos.map(tr => (tr.color ? <Text color={tr.color}>{tr.texto}</Text> : tr.texto))}
           </Text>

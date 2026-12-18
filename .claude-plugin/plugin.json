@@ -1,6 +1,6 @@
 {
   "name": "orbe-voz",
-  "version": "0.3.0",
-  "description": "Esfera de partículas que muestra el estado de Claude (reposo, pensando, hablando, listo) y lee en voz alta cada respuesta con Piper, una voz neuronal local en español",
+  "version": "0.4.0",
+  "description": "Esfera de partículas que muestra el estado de Claude (reposo, pensando, hablando, listo, error) y lee en voz alta cada respuesta con Piper, una voz neuronal local en español",
   "types": "./types/index.d.ts"
 }

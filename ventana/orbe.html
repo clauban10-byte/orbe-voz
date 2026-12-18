@@ -7,7 +7,8 @@
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { background: #090a0f; height: 100vh; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }
-    canvas { display: block; cursor: pointer; }
+    canvas { display: block; cursor: pointer; position: absolute; top: 0; left: 0; }
+    #glCanvas { width: 100%; height: 100%; }
     .estado { position: absolute; top: 28px; left: 50%; transform: translateX(-50%); padding: 8px 22px; border-radius: 999px; background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.18); color: #fff; font-size: 16px; font-weight: 600; letter-spacing: 2px; text-transform: uppercase; pointer-events: none; transition: box-shadow .4s, border-color .4s; }
     .hint { position: absolute; bottom: 22px; width: 100%; text-align: center; color: rgba(255,255,255,.4); font-size: 13px; pointer-events: none; }
     #mic { position: absolute; bottom: 52px; left: 50%; transform: translateX(-50%); background: rgba(255,255,255,.08); color: rgba(255,255,255,.8); border: 1px solid rgba(255,255,255,.2); border-radius: 999px; padding: 8px 18px; font-size: 13px; cursor: pointer; }
@@ -15,6 +16,7 @@
   </style>
 </head>
 <body>
+  <canvas id="glCanvas"></canvas>
   <canvas id="orbCanvas"></canvas>
   <div class="estado" id="estado">En reposo</div>
   <button id="mic" type="button">Activar micrófono para que reaccione a tu voz</button>
@@ -25,6 +27,7 @@
     // Estados que escribe el mod: reposo, pensando, hablando. "escuchando" sale del micrófono.
     const canvas = document.getElementById('orbCanvas');
     const ctx = canvas.getContext('2d');
+    const glCanvas = document.getElementById('glCanvas');
     const etiqueta = document.getElementById('estado');
     let width, height, ORB_RADIUS;
     const FOV = 420;
@@ -36,6 +39,7 @@
       pensando:   { texto: 'Pensando',    primary: '214, 150, 255', secondary: '90, 200, 255',  giro: 0.022, pulso: 0.06 },
       listo:      { texto: 'Listo',       primary: '255, 225, 120', secondary: '0, 240, 255', giro: 0.012, pulso: 0.04 },
       hablando:   { texto: 'Hablando',    primary: '0, 255, 136',  secondary: '0, 153, 255',  giro: 0.008, pulso: 0.12 },
+      error:      { texto: 'Error',       primary: '255, 59, 74',  secondary: '122, 0, 16',   giro: 0.012, pulso: 0.1 },
     };
     let estadoMod = 'reposo';
     let colorActual = { p: [0, 240, 255], s: [138, 43, 226] };
@@ -44,7 +48,10 @@
       width = canvas.width = window.innerWidth;
       height = canvas.height = window.innerHeight;
       ORB_RADIUS = Math.min(width, height) * 0.33;
+      if (gl) { DPR = Math.min(2, window.devicePixelRatio || 1); glCanvas.width = Math.round(width * DPR); glCanvas.height = Math.round(height * DPR); }
     }
+    let gl = null, DPR = 1;
+    // medir() se llama de nuevo tras preparar WebGL (más abajo).
     medir();
     window.addEventListener('resize', () => { medir(); crearParticulas(); });
 
@@ -126,12 +133,112 @@
     sondear();
 
     let rotY = 0, rotX = 0, t = 0, impulso = 0, energia = 0;
+    let estPrev = '', errorDesde = 0;
+
+    // ---------- Esfera WebGL2 (24.000 partículas) con respaldo al canvas 2D ----------
+    // ?modo=2d fuerza el canvas 2D. Si WebGL2 no existe, falla el shader o se pierde el contexto, se usa el 2D.
+    const N_GL = 24000;
+    let modoGL = false, progGL = null, vaoGL = null, U = {};
+    function aRespaldo2D() {
+      modoGL = false; gl = null;
+      glCanvas.style.display = 'none';
+      medir();
+    }
+    function iniciarGL() {
+      if (new URLSearchParams(location.search).get('modo') === '2d') return false;
+      try {
+        gl = glCanvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+        if (!gl) return false;
+        const VS = `#version 300 es
+          in vec3 aPos; in float aSeed;
+          uniform float uTiempo, uGiroY, uGiroX, uEnergia, uGlitch, uRadio, uDpr;
+          uniform vec2 uRes; uniform vec3 uCol1, uCol2;
+          out vec3 vCol; out float vAlpha;
+          float hash(float x) { return fract(sin(x * 12.9898) * 43758.5453); }
+          void main() {
+            vec3 p = aPos;
+            // Ruido barato: dos senos/cosenos con fase propia de cada partícula.
+            float ruido = sin(dot(p, vec3(7.1, 5.3, 6.2)) + uTiempo * 0.05 + aSeed * 6.2832) * cos(p.y * 4.0 - uTiempo * 0.031);
+            // Onda radial que viaja de polo a polo y crece con la energía.
+            float onda = sin(p.z * 9.0 - uTiempo * 0.18) * (0.012 + uEnergia * 0.05);
+            float r = 1.0 + uEnergia * 0.12 + onda + ruido * 0.012;
+            p *= r;
+            // Glitch: parte de las partículas salta de lugar unos instantes.
+            if (uGlitch > 0.0) {
+              float h = hash(aSeed * 91.7 + floor(uTiempo * 0.7));
+              if (h > 0.72) p.xy += vec2(hash(h * 13.1) - 0.5, hash(h * 7.7) - 0.5) * 0.5 * uGlitch;
+            }
+            float cY = cos(uGiroY), sY = sin(uGiroY), cX = cos(uGiroX), sX = sin(uGiroX);
+            float x1 = p.x * cY - p.z * sY, z1 = p.z * cY + p.x * sY;
+            float y2 = p.y * cX - z1 * sX, z2 = z1 * cX + p.y * sX;
+            float R = uRadio * uDpr;
+            float escala = 420.0 / (420.0 + (z2 + 1.0) * uRadio);
+            vec2 pos = vec2(x1, y2) * R * escala;
+            gl_Position = vec4(pos.x / (uRes.x * 0.5), -pos.y / (uRes.y * 0.5), 0.0, 1.0);
+            gl_PointSize = (1.3 + aSeed * 2.4) * escala * (1.0 + uEnergia * 0.5) * uDpr * 2.2;
+            vAlpha = clamp((1.0 - z2) / 1.5, 0.3, 1.0);
+            vCol = aSeed < 0.25 ? uCol2 : uCol1;
+          }`;
+        const FS = `#version 300 es
+          precision mediump float;
+          in vec3 vCol; in float vAlpha; out vec4 color;
+          void main() {
+            float d = length(gl_PointCoord - 0.5) * 2.0;
+            float a = 1.0 - smoothstep(0.0, 1.0, d);
+            color = vec4(vCol * a * a * vAlpha * 0.55, 1.0);
+          }`;
+        const compilar = (tipo, fuente) => {
+          const sh = gl.createShader(tipo); gl.shaderSource(sh, fuente); gl.compileShader(sh);
+          if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+          return sh;
+        };
+        progGL = gl.createProgram();
+        gl.attachShader(progGL, compilar(gl.VERTEX_SHADER, VS));
+        gl.attachShader(progGL, compilar(gl.FRAGMENT_SHADER, FS));
+        gl.linkProgram(progGL);
+        if (!gl.getProgramParameter(progGL, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(progGL));
+        // VBO estático: x, y, z y una semilla por partícula (esfera de Fibonacci).
+        const datos = new Float32Array(N_GL * 4), aureo = (1 + Math.sqrt(5)) / 2;
+        for (let i = 0; i < N_GL; i++) {
+          const th = 2 * Math.PI * i / aureo, ph = Math.acos(1 - 2 * (i + 0.5) / N_GL);
+          datos[i * 4] = Math.sin(ph) * Math.cos(th); datos[i * 4 + 1] = Math.sin(ph) * Math.sin(th);
+          datos[i * 4 + 2] = Math.cos(ph); datos[i * 4 + 3] = Math.random();
+        }
+        vaoGL = gl.createVertexArray(); gl.bindVertexArray(vaoGL);
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+        gl.bufferData(gl.ARRAY_BUFFER, datos, gl.STATIC_DRAW);
+        const aPos = gl.getAttribLocation(progGL, 'aPos'), aSeed = gl.getAttribLocation(progGL, 'aSeed');
+        gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 16, 0);
+        gl.enableVertexAttribArray(aSeed); gl.vertexAttribPointer(aSeed, 1, gl.FLOAT, false, 16, 12);
+        for (const n of ['uTiempo', 'uGiroY', 'uGiroX', 'uEnergia', 'uGlitch', 'uRadio', 'uDpr', 'uRes', 'uCol1', 'uCol2']) U[n] = gl.getUniformLocation(progGL, n);
+        gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+        return true;
+      } catch (err) { console.warn('WebGL2 no disponible, uso el canvas 2D:', err); return false; }
+    }
+    glCanvas.addEventListener('webglcontextlost', e => { e.preventDefault(); aRespaldo2D(); });
+    modoGL = iniciarGL();
+    if (!modoGL) aRespaldo2D(); else medir();
+    function dibujarGL(rotY, rotX, glitch) {
+      gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+      gl.clearColor(9 / 255, 10 / 255, 15 / 255, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(progGL); gl.bindVertexArray(vaoGL);
+      gl.uniform1f(U.uTiempo, t); gl.uniform1f(U.uGiroY, rotY); gl.uniform1f(U.uGiroX, rotX);
+      gl.uniform1f(U.uEnergia, energia); gl.uniform1f(U.uGlitch, glitch);
+      gl.uniform1f(U.uRadio, ORB_RADIUS); gl.uniform1f(U.uDpr, DPR);
+      gl.uniform2f(U.uRes, glCanvas.width, glCanvas.height);
+      gl.uniform3f(U.uCol1, colorActual.p[0] / 255, colorActual.p[1] / 255, colorActual.p[2] / 255);
+      gl.uniform3f(U.uCol2, colorActual.s[0] / 255, colorActual.s[1] / 255, colorActual.s[2] / 255);
+      gl.drawArrays(gl.POINTS, 0, N_GL);
+    }
     window.addEventListener('click', () => { impulso = 0.08; });
     const mezclar = (a, b, k) => a.map((v, i) => v + (b[i] - v) * k);
     const rgb = a => a.map(Math.round).join(', ');
 
     let ultimoT = performance.now();
+    document.addEventListener('visibilitychange', () => { ultimoT = performance.now(); });
     function animate(ahora = performance.now()) {
+      if (document.hidden) { ultimoT = ahora; requestAnimationFrame(animate); return; }
       const dt = Math.min(3, (ahora - ultimoT) / (1000 / 60));
       ultimoT = ahora;
       t += dt;
@@ -140,6 +247,9 @@
       const escuchando = estadoMod === 'reposo' && nivelMic > 0.035;
       const est = escuchando ? 'escuchando' : estadoMod;
       const cfg = ESTADOS[est] || ESTADOS.reposo;
+      // Error: los primeros 300 ms las partículas "saltan" (glitch) y luego se calma.
+      if (est !== estPrev) { if (est === 'error') errorDesde = performance.now(); estPrev = est; }
+      const glitch = est === 'error' ? Math.max(0, 1 - (performance.now() - errorDesde) / 300) : 0;
       if (etiqueta.textContent !== cfg.texto) etiqueta.textContent = cfg.texto;
 
       // Transición suave de colores entre estados.
@@ -153,11 +263,11 @@
       if (envolvente) { const k = Math.floor((Date.now() - inicioAudio) / (1000 / 60)); if (k >= 0 && k < envolvente.length) vozReal = envolvente[k]; }
       const objetivo = est === 'hablando' ? (vozReal >= 0 ? 0.15 + 0.85 * vozReal : 0.5 + 0.5 * Math.abs(Math.sin(t * 0.21) * Math.sin(t * 0.07 + 1)))
         : est === 'listo' ? (() => { const f = (Date.now() % 1200) / 1200, pu = c => Math.exp(-((f - c) ** 2) / 0.0018); return 0.25 + 0.75 * Math.max(pu(0.12), 0.7 * pu(0.3)); })()
-        : est === 'escuchando' ? Math.min(1, nivelMic * 9) : est === 'pensando' ? 0.35 : 0.1;
+        : est === 'escuchando' ? Math.min(1, nivelMic * 9) : est === 'pensando' ? 0.35 : est === 'error' ? 0.7 : 0.1;
       energia += (objetivo - energia) * (1 - Math.exp(-dt / 60 / (est === 'listo' ? 0.03 : 0.08)));
 
-      ctx.fillStyle = 'rgba(9, 10, 15, 0.32)';
-      ctx.fillRect(0, 0, width, height);
+      if (modoGL) ctx.clearRect(0, 0, width, height); // la capa 2D va encima del WebGL: solo brillo y anillos
+      else { ctx.fillStyle = 'rgba(9, 10, 15, 0.32)'; ctx.fillRect(0, 0, width, height); }
       const glow = ctx.createRadialGradient(width / 2, height / 2, 10, width / 2, height / 2, ORB_RADIUS * (1.25 + energia * 0.4));
       glow.addColorStop(0, `rgba(${P}, ${0.12 + energia * 0.18})`);
       glow.addColorStop(0.6, `rgba(${S}, ${0.04 + energia * 0.06})`);
@@ -189,6 +299,7 @@
       impulso *= 0.94;
       const cY = Math.cos(rotY), sY = Math.sin(rotY), cX = Math.cos(rotX), sX = Math.sin(rotX);
 
+      if (modoGL) { dibujarGL(rotY, rotX, glitch); requestAnimationFrame(animate); return; }
       // Proyección sin crear objetos nuevos por cuadro (60 fps estables).
       const n = particles.length;
       for (let i = 0; i < n; i++) {
@@ -207,8 +318,10 @@
           p.offsetX += (Math.cos(a) * f - p.offsetX) * 0.2;
           p.offsetY += (Math.sin(a) * f - p.offsetY) * 0.2;
         } else { p.offsetX *= 0.9; p.offsetY *= 0.9; }
-        PX[i] = width / 2 + px + p.offsetX;
-        PY[i] = height / 2 + py + p.offsetY;
+        // Glitch del error: parte de las partículas salta unos píxeles al azar.
+        const salto = glitch > 0 && (i % 4 === 0) ? (Math.random() - 0.5) * 40 * glitch : 0;
+        PX[i] = width / 2 + px + p.offsetX + salto;
+        PY[i] = height / 2 + py + p.offsetY + (salto ? (Math.random() - 0.5) * 20 * glitch : 0);
         PZ[i] = z2;
         PR[i] = p.size * scale * (1 + energia * 0.5);
         ORDEN[i] = i;

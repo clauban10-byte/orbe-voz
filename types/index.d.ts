@@ -1,4 +1,4 @@
-export type EstadoOrbe = 'reposo' | 'pensando' | 'hablando' | 'listo'
+export type EstadoOrbe = 'reposo' | 'pensando' | 'hablando' | 'listo' | 'error'
 
 declare module 'claude-code' {
   interface PluginState {

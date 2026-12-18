@@ -10,7 +10,9 @@ const PUERTO = Number(process.env.ORBE_PUERTO) || 47321;
 
 createServer(async (req, res) => {
   try {
-    if (req.url === '/' || req.url === '/index.html') {
+    // Se ignora la query (?modo=2d la lee la página, no el servidor).
+    const ruta = (req.url ?? '').split('?')[0];
+    if (ruta === '/' || ruta === '/index.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
       res.end(await readFile(join(dir, 'orbe.html')));
       return;

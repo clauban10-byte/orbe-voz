@@ -38,7 +38,10 @@ public class OrbeFlotante : Form
     int lado = 320;
     double t, rotY, rotX, energia = 0.1, impulso;
     double[] colP = { 0, 240, 255 }, colS = { 138, 43, 226 };
-    string estado = "reposo";
+    string estado = "reposo", estadoPrevio = "reposo";
+    DateTime errorDesde = DateTime.MinValue;
+    double glitch; // 1 al empezar un error y baja a 0 en 300 ms
+    readonly Random azarGlitch = new Random();
     long ultimaLectura, inicioAudio;
     string wavActual = "";
     float[] envolvente;
@@ -175,6 +178,7 @@ public class OrbeFlotante : Form
         {
             case "pensando": p = new double[] { 214, 150, 255 }; s = new double[] { 90, 200, 255 }; giro = 0.022; break;
             case "hablando": p = new double[] { 0, 255, 136 }; s = new double[] { 0, 153, 255 }; giro = 0.008; break;
+            case "error": p = new double[] { 255, 59, 74 }; s = new double[] { 122, 0, 16 }; giro = 0.012; break;
             case "listo": p = new double[] { 255, 225, 120 }; s = new double[] { 0, 240, 255 }; giro = 0.012; break;
             default: p = new double[] { 0, 240, 255 }; s = new double[] { 138, 43, 226 }; giro = 0.004; break;
         }
@@ -198,6 +202,9 @@ public class OrbeFlotante : Form
         t += dt;
         LeerEstado();
         if (IsDisposed) return;
+        // Error: efecto glitch breve (300 ms) al entrar en ese estado.
+        if (estado != estadoPrevio) { if (estado == "error") errorDesde = DateTime.Now; estadoPrevio = estado; }
+        glitch = estado == "error" ? Math.Max(0, 1 - (DateTime.Now - errorDesde).TotalMilliseconds / 300.0) : 0;
         double[] objP, objS; double giro;
         Paleta(out objP, out objS, out giro);
         double kc = 1 - Math.Exp(-dt / 60 / 0.32);
@@ -205,7 +212,7 @@ public class OrbeFlotante : Form
         double voz = -1;
         if (envolvente != null) { long k = (AhoraMs() - inicioAudio) / (1000 / 60); if (k >= 0 && k < envolvente.Length) voz = envolvente[k]; }
         double objetivo = estado == "hablando" ? (voz >= 0 ? 0.15 + 0.85 * voz : 0.5 + 0.5 * Math.Abs(Math.Sin(t * 0.21) * Math.Sin(t * 0.07 + 1)))
-            : estado == "listo" ? Latido() : estado == "pensando" ? 0.35 : 0.1;
+            : estado == "listo" ? Latido() : estado == "pensando" ? 0.35 : estado == "error" ? 0.7 : 0.1;
         energia += (objetivo - energia) * (1 - Math.Exp(-dt / 60 / (estado == "listo" ? 0.03 : 0.08)));
         rotY += (giro + impulso) * dt; rotX += (giro * 0.35 + impulso * 0.5) * dt; impulso *= Math.Pow(0.94, dt);
         Dibujar();
@@ -259,7 +266,8 @@ public class OrbeFlotante : Form
                     double x1 = bx * cY - bz * sY, z1 = bz * cY + bx * sY;
                     double y2 = by * cX - z1 * sX, z2 = z1 * cX + by * sX;
                     double esc = 420 / (420 + z2 + R);
-                    px[i] = (float)(cx + x1 * esc); py[i] = (float)(cy + y2 * esc); pz[i] = (float)z2; orden[i] = i;
+                    px[i] = (float)(cx + x1 * esc); py[i] = (float)(cy + y2 * esc);
+                    if (glitch > 0 && i % 4 == 0) { px[i] += (float)((azarGlitch.NextDouble() - 0.5) * 0.12 * L * glitch); py[i] += (float)((azarGlitch.NextDouble() - 0.5) * 0.06 * L * glitch); } pz[i] = (float)z2; orden[i] = i;
                 }
                 Array.Sort((float[])pz.Clone(), orden);
                 Array.Reverse(orden);
@@ -271,7 +279,7 @@ public class OrbeFlotante : Form
                         g.FillEllipse(pincel, px[i] - rad, py[i] - rad, rad * 2, rad * 2);
                 }
                 // Etiqueta del estado.
-                string texto = estado == "pensando" ? "PENSANDO" : estado == "hablando" ? "HABLANDO" : estado == "listo" ? "LISTO" : "EN REPOSO";
+                string texto = estado == "error" ? "ERROR" : estado == "pensando" ? "PENSANDO" : estado == "hablando" ? "HABLANDO" : estado == "listo" ? "LISTO" : "EN REPOSO";
                 using (var fuente = new Font("Segoe UI Semibold", Math.Max(8f, L / 32f)))
                 {
                     var medida = g.MeasureString(texto, fuente);
