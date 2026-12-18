@@ -82,7 +82,7 @@
     document.getElementById('mic').addEventListener('click', async e => {
       e.stopPropagation();
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
         const actx = new AudioContext();
         analizador = actx.createAnalyser();
         analizador.fftSize = 512;
@@ -98,6 +98,31 @@
       for (const v of datosMic) { const x = (v - 128) / 128; suma += x * x; }
       return Math.sqrt(suma / datosMic.length);
     }
+
+    // Interrumpir hablando (barge-in): VAD por RMS con piso de ruido adaptativo.
+    // El piso sube lento y baja rápido cuando no hay voz. Mientras el orbe habla, la voz de Piper
+    // se cuela al micrófono (la reproduce PowerShell, el navegador no puede cancelar ese eco),
+    // así que el umbral se multiplica x6.
+    let pisoRuido = 0.004, vozDesde = 0, paradaEnviada = false, avisoHasta = 0;
+    setInterval(() => {
+      if (!analizador) return;
+      const ahora = performance.now();
+      const rms = leerMic();
+      const hablando = estadoMod === 'hablando';
+      if (!hablando) { paradaEnviada = false; vozDesde = 0; }
+      let umbral = Math.min(0.035, Math.max(0.008, Math.max(pisoRuido * 3, 0.008)));
+      if (hablando) umbral *= 6;
+      const hayVoz = rms > umbral;
+      if (!hayVoz) pisoRuido += (rms - pisoRuido) * (rms < pisoRuido ? 0.2 : 0.02);
+      if (hablando && hayVoz) {
+        if (!vozDesde) vozDesde = ahora;
+        if (!paradaEnviada && ahora - vozDesde >= 450) {
+          paradaEnviada = true;
+          fetch('/parar', { method: 'POST' }).catch(() => {});
+          avisoHasta = ahora + 2500; // el aviso se pinta en el bucle de dibujo
+        }
+      } else vozDesde = 0;
+    }, 30);
 
     // Estado del mod (lo escribe Claude Code en estado.json).
     // Envolvente (volumen cada 1/60 s) del WAV que está sonando, para latir con la voz real.
@@ -250,7 +275,8 @@
       // Error: los primeros 300 ms las partículas "saltan" (glitch) y luego se calma.
       if (est !== estPrev) { if (est === 'error') errorDesde = performance.now(); estPrev = est; }
       const glitch = est === 'error' ? Math.max(0, 1 - (performance.now() - errorDesde) / 300) : 0;
-      if (etiqueta.textContent !== cfg.texto) etiqueta.textContent = cfg.texto;
+      const textoEtiqueta = performance.now() < avisoHasta ? 'Te escuché: me callo' : cfg.texto;
+      if (etiqueta.textContent !== textoEtiqueta) etiqueta.textContent = textoEtiqueta;
 
       // Transición suave de colores entre estados.
       const kColor = 1 - Math.exp(-dt / 60 / 0.32);

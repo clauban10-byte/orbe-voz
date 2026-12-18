@@ -172,20 +172,171 @@ export function dibujarOrbe(est: EstadoOrbe, t: number, cols: number, filas: num
   return lineas
 }
 
+// Cumple el algoritmo de Luhn (validación de números de tarjeta).
+function cumpleLuhn(digitos: string): boolean {
+  let suma = 0
+  let doble = false
+  for (let i = digitos.length - 1; i >= 0; i--) {
+    let d = digitos.charCodeAt(i) - 48
+    if (doble) { d *= 2; if (d > 9) d -= 9 }
+    suma += d
+    doble = !doble
+  }
+  return suma % 10 === 0
+}
+
+// Reemplaza por "clave oculta" lo que parece un secreto, para no leerlo en voz alta.
+// Se aplica antes de las demás limpiezas, que podrían romper los patrones (guiones bajos, etc.).
+export function ocultarSecretos(texto: string): string {
+  const OCULTO = 'clave oculta'
+  return texto
+    .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g, OCULTO)
+    .replace(/\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}/g, OCULTO)
+    .replace(/\b(?:gh[pous]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, OCULTO)
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, OCULTO)
+    .replace(/\bAIza[0-9A-Za-z_-]{35}/g, OCULTO)
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, OCULTO)
+    .replace(/\beyJ[\w-]+\.eyJ[\w-]+\.[\w-]+/g, OCULTO)
+    // Asignaciones: se conserva el nombre y se oculta el valor (API_KEY=abc, "password": "x", token: x).
+    .replace(
+      // La palabra clave va sola o unida por _ . - (o pegada a api, access, auth...), para no tomar "monkey".
+      /(?<![\w.-])(["']?(?:[\w.-]*[_.-]|api|access|auth|private|client|bearer)?(?:key|token|secret|passw(?:or)?d|pwd|contraseña)(?:[_.-][\w.-]*)?["']?\s*[:=]\s*)("[^"\n]*"|'[^'\n]*'|[^\s,;"'}]+)/gi,
+      (_t, nombre: string) => `${nombre}${OCULTO}`,
+    )
+    // Tarjetas: 13 a 19 dígitos (con espacios o guiones) que pasen Luhn.
+    .replace(/(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g, m => {
+      const d = m.replace(/[ -]/g, '')
+      return d.length >= 13 && d.length <= 19 && cumpleLuhn(d) ? OCULTO : m
+    })
+    // Cadenas largas aleatorias: 32+ caracteres hex, o base64 con letras y números mezclados.
+    .replace(/[A-Za-z0-9+_-]{32,}={0,2}/g, m => {
+      const hex = /^[0-9a-fA-F]+$/.test(m)
+      const mezcla = /\d/.test(m) && /[a-z]/.test(m) && /[A-Z]/.test(m)
+      return hex || mezcla ? OCULTO : m
+    })
+}
+
+// Prepara el texto para que Piper (voz es_MX, espeak) lo diga natural: rutas, comandos,
+// hashes, versiones, identificadores y símbolos se convierten en palabras o se descartan.
+// Se aplica por línea, ANTES de quitar las marcas de formato (el código en línea y los _ importan).
+export function normalizarParaVoz(texto: string): string {
+  const antes = (s: string, i: number, re: RegExp) => re.test(s.slice(0, i))
+  const limpiaNombre = (n: string) => n.replace(/^\.+/, '').replace(/[-_.]+/g, ' ').trim()
+  const ES_ARCHIVO = /^(.+)\.([A-Za-z][A-Za-z0-9]{0,5})$/
+  // Convierte una ruta en "el archivo X" / "la carpeta X" (o solo el nombre si ya lo dice antes).
+  const leerRuta = (ruta: string, i: number, s: string, valida: boolean): string => {
+    const cola = /[.-]+$/.exec(ruta)?.[0] ?? ''
+    const r = cola ? ruta.slice(0, -cola.length) : ruta
+    if (!valida || !r) return ruta
+    const ultimo = r.split(/[\\/]/).filter(Boolean).pop() ?? ''
+    const arch = ES_ARCHIVO.exec(ultimo)
+    const nombre = limpiaNombre(arch ? arch[1] ?? ultimo : ultimo)
+    if (!nombre) return ruta
+    const ya = antes(s, i, /(?:archivo|carpeta|directorio)\s*$/i)
+    const prefijo = ya ? '' : arch ? 'el archivo ' : 'la carpeta '
+    return `${prefijo}${nombre}${cola.startsWith('.') ? '.' : ''}`
+  }
+  const unidad = (n: string, u: string): string => {
+    const uno = n === '1'
+    const t: Record<string, [string, string]> = {
+      MB: ['mega', 'megas'], GB: ['giga', 'gigas'], KB: ['kilobyte', 'kilobytes'], kB: ['kilobyte', 'kilobytes'],
+      ms: ['milisegundo', 'milisegundos'], s: ['segundo', 'segundos'],
+      fps: ['cuadro por segundo', 'cuadros por segundo'], FPS: ['cuadro por segundo', 'cuadros por segundo'],
+    }
+    return `${n} ${t[u]?.[uno ? 0 : 1] ?? u}`
+  }
+  return texto
+    .replace(/[*`]/g, '')
+    // Rutas con letra de unidad (C:/whisper, C:\Users\x).
+    .replace(/(?<![A-Za-z0-9])[A-Za-z]:[\\/][\w.\\/-]*/g, (m, i: number, s: string) => leerRuta(m, i, s, true))
+    // Rutas relativas/absolutas: solo si lo parecen (extensión, 3+ tramos o inicio ./ ~/ /).
+    .replace(/(?<![\w.:\\/~-])(?:~[\\/]|\.{1,2}[\\/]|[\\/])?[\w.-]+(?:[\\/][\w.-]+)+/g, (m, i: number, s: string) => {
+      const pref = /^(?:~[\\/]|\.{1,2}[\\/]|[\\/])/.test(m)
+      const segs = m.replace(/^(?:~[\\/]|\.{1,2}[\\/]|[\\/])/, '').replace(/[.-]+$/, '').split(/[\\/]/)
+      const valida =
+        !/[^\x00-\x7f]/.test(m) &&
+        /[A-Za-z]/.test(segs[segs.length - 1] ?? '') &&
+        (pref || segs.length >= 3 || segs.some(g => ES_ARCHIVO.test(g)))
+      return leerRuta(m, i, s, valida)
+    })
+    // Nombres de archivo sueltos con extensión conocida (register.tsx).
+    .replace(/(?<![\w.-])[\w-]+\.(?:tsx?|mts|json|md|py|html|css|txt|pdf|docx|xlsx|pptx|exe|bat|ps1|ya?ml)(?![\w-])/g,
+      (m, i: number, s: string) => leerRuta(m, i, s, true))
+    // Comandos con barra (/orbe-ventana): "el comando orbe ventana".
+    .replace(/(?<![\w.:\\/~-])\/([A-Za-z][\w-]*)(?![\w\\/])/g, (_m, nombre: string, i: number, s: string) =>
+      `${antes(s, i, /(?:comando|ventana)\s*$/i) ? '' : 'el comando '}${nombre.replace(/[-_]+/g, ' ')}`)
+    // Query sobrante (?modo=2d) -> "modo 2D".
+    .replace(/\?([A-Za-z][\w-]*)=([\w.-]+)/g, (_m, k: string, v: string) =>
+      ` ${k.replace(/[-_]/g, ' ')} ${/^\d+[a-z]$/i.test(v) ? v.toUpperCase() : v}`)
+    // Hashes (7-40 hex con letra y dígito): se quitan junto con "commit"; limpia paréntesis y comas vacíos.
+    .replace(/(?:\b(?:commit|hash|sha)\s+)?\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/gi, '')
+    .replace(/\(\s*,\s*/g, '(')
+    .replace(/,\s*\)/g, ')')
+    .replace(/\(\s*\)/g, '')
+    // Versiones: v0.4.0 / 0.4.0 -> "versión 0 punto 4 punto 0" (sin tocar 24.000.000 ni fechas).
+    .replace(/(?<![\w.,])(v)?(\d+(?:\.\d+)+)(?![\w]|[.,]\d)/gi, (m, v: string | undefined, num: string, i: number, s: string) => {
+      const p = num.split('.')
+      if (!v && (p.length !== 3 || p.slice(1).every(x => x.length === 3) || p[2]?.length === 4)) return m
+      return `${antes(s, i, /versi[oó]n\s*$/i) ? '' : 'versión '}${p.join(' punto ')}`
+    })
+    // Símbolos.
+    .replace(/\s*(?:→|->|=>|⇒)\s*/g, ' y pasa a ')
+    .replace(/(\d)\s*[–—]\s*(?=\d)/g, '$1 a ')
+    .replace(/\s*[—–·•|]\s*/g, ', ')
+    .replace(/[~≈]\s?(?=\d)/g, 'unos ')
+    .replace(/(\d)\s?(MB|GB|KB)\/s\b/g, (_m, n: string, u: string) => `${unidad(n, u)} por segundo`)
+    .replace(/(\d{2,})\s?[x×]\s?(?=\d{2,})/g, '$1 por ')
+    .replace(/(?<![\w])[x×]\s?(?!86\b|64\b|32\b)(\d+(?:[.,]\d+)?)(?![\w])/g, 'por $1')
+    .replace(/(\d[\d.,]*)\s?%/g, '$1 por ciento')
+    .replace(/(\d[\d.,]*)\s?(MB|GB|KB|kB|ms|fps|FPS|s)(?![\w/])/g, (_m, n: string, u: string) => unidad(n, u))
+    .replace(/(\d)\s*\+\s*(?=\d)/g, '$1 más ')
+    .replace(/(?<![<>=!])=(?![=>])/g, ' igual a ')
+    .replace(/&/g, ' y ')
+    .replace(/@/g, ' arroba ')
+    .replace(/([\p{L}])\((s|es)\)/gu, '$1$2')
+    .replace(/\s*[(]\s*/g, ', ')
+    .replace(/\s*[)]/g, ',')
+    .replace(/[“”«»„"‘’]/g, '')
+    .replace(/(?<![\p{L}\d])'|'(?![\p{L}\d])/gu, '')
+    // Identificadores camelCase y snake_case -> palabras.
+    .replace(/\b[A-Za-z][A-Za-z0-9_]*\b/g, tok => {
+      const camel = /^[a-z]/.test(tok) && /[a-z0-9][A-Z]/.test(tok)
+      if (!tok.includes('_') && !camel) return tok
+      return tok
+        .replace(/(?<=[a-z0-9])(?=[A-Z])/g, '_')
+        .split('_')
+        .filter(Boolean)
+        .map(w => (/^[A-Z][a-z0-9]+$/.test(w) ? w.toLowerCase() : w))
+        .join(' ')
+    })
+    .replace(/\by\/o\b/gi, 'y o')
+    .replace(/\b([A-Z]{2,})\/([A-Z]{2,})\b/g, '$1 $2')
+    .replace(/(\p{L})\/(?=\p{L})/gu, '$1 o ')
+    .replace(/_/g, ' ')
+    // Cierre: espacios, comas dobles, espacio antes de puntuación.
+    .replace(/\s+/g, ' ')
+    .replace(/(?:\s*,){2,}/g, ',')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .replace(/,\s*([.!?;:])/g, '$1')
+    .replace(/^[\s,]+/, '')
+    .trim()
+}
+
 // Lo que se lee en voz alta: la respuesta completa, sin código, tablas, enlaces,
 // emojis ni marcas de formato (idea tomada de toSpeakableText de OpenUltron).
 export function textoParaLeer(respuesta: string): string {
-  const texto = respuesta
+  const texto = ocultarSecretos(respuesta)
     .replace(/```[\s\S]*?```/g, ' ')
     .split('\n')
     .filter(l => !/^\s*\|/.test(l) && !/^\s*[-=]{3,}\s*$/.test(l))
     .map(l => {
-      const limpia = l
+      const limpia = normalizarParaVoz(l
         .replace(/^\s*#{1,6}\s+/, '')
         .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')
         .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-        .replace(/https?:\/\/\S+/g, '')
-        .replace(/[*_`>~]/g, '')
+        .replace(/https?:\/\/\S+/g, ''))
+        .replace(/[*`>~]/g, '')
+        .replace(/_/g, ' ')
         .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, '')
         .trim()
       // Las líneas sin puntuación final (títulos, viñetas) terminan en pausa.
@@ -260,6 +411,8 @@ async function hablarConPiper($: EngineInterface, texto: string, control: AbortC
   if (!listo) return false
   for (let i = 0; i < trozos.length; i++) {
     if (control.signal.aborted || !listo) return true
+    // Si la ventana pidió callar (parar.txt), no se reproducen las frases siguientes.
+    if (await $.fs.exists(archivoParar()).catch(() => false)) { control.abort(); return true }
     const siguiente = i + 1 < trozos.length ? generar(i + 1) : Promise.resolve(true)
     hablandoHasta = Date.now() + 5000 + (trozos[i]?.length ?? 0) * 90
     await ponerEstado($, 'hablando', { wav: wav(i).split('/').pop() ?? '', inicio: Date.now() })

@@ -10,6 +10,10 @@ Un mod de Claude Code que muestra una esfera de partículas animada junto al cha
 
 La lectura empieza frase por frase, así que la voz arranca casi al instante. Si escribes o dictas mientras habla, se calla.
 
+**Claves ocultas:** antes de leer en voz alta, el orbe reemplaza por "clave oculta" lo que parece un secreto: bloques PEM, claves `sk-`, `ghp_`, `AKIA`, `AIza`, `xox`, JWT, valores de `API_KEY=`, `password:`, `token:` y similares (se conserva el nombre), números de tarjeta (validados con Luhn) y cadenas largas aleatorias. Las rutas y los RUT no se tocan.
+
+**Interrupción por voz:** si hablas mientras el orbe lee, se calla ("Te escuché: me callo"). Requiere abrir `/orbe-ventana` y activar el micrófono; la ventana detecta tu voz de forma sostenida (~450 ms) sobre el ruido ambiente y avisa al mod por una petición local `POST /parar`, aceptada solo desde esa misma página. Con parlantes la voz de Piper se cuela al micrófono, por eso el umbral es más alto mientras habla: habla con claridad o usa audífonos para mayor fiabilidad.
+
 ## Requisitos
 
 - Windows 10 u 11 (usa PowerShell para reproducir el audio).

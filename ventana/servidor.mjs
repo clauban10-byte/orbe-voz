@@ -1,7 +1,7 @@
 // Servidor local mínimo del orbe: sirve la página y el estado que escribe el mod.
 // Solo escucha en 127.0.0.1 (no se ve desde la red).
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -15,6 +15,18 @@ createServer(async (req, res) => {
     if (ruta === '/' || ruta === '/index.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
       res.end(await readFile(join(dir, 'orbe.html')));
+      return;
+    }
+    // Interrupción por voz: la página pide callar al mod. Solo se acepta desde esta misma
+    // página (Origin exacto), para que otra web no pueda callar el orbe.
+    if (ruta === '/parar') {
+      const origen = req.headers.origin;
+      if (req.method !== 'POST' || (origen !== `http://127.0.0.1:${PUERTO}` && origen !== `http://localhost:${PUERTO}`)) {
+        res.writeHead(403); res.end();
+        return;
+      }
+      await writeFile(join(dir, 'parar.txt'), '1');
+      res.writeHead(204); res.end();
       return;
     }
     if (req.url?.startsWith('/estado')) {
