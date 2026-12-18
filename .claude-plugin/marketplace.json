@@ -1,0 +1,5 @@
+{
+  "name": "orbe-voz",
+  "owner": { "name": "clauban10-byte" },
+  "plugins": [{ "name": "orbe-voz", "source": "./" }]
+}
