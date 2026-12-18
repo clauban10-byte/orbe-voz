@@ -44,47 +44,103 @@ const BITS_BRAILLE = [
   [0x40, 0x80],
 ]
 
-// Un cuadro del orbe: líneas de braille, de cols x filas caracteres.
-export function dibujarOrbe(est: EstadoOrbe, t: number, cols: number, filas: number): string[] {
+// Paletas por estado (las mismas de la ventana): color principal y secundario.
+type RGB = [number, number, number]
+export const PALETAS: Record<EstadoOrbe, { p: RGB; s: RGB; giro: number }> = {
+  reposo: { p: [0, 240, 255], s: [138, 43, 226], giro: 0.07 },
+  pensando: { p: [214, 150, 255], s: [90, 200, 255], giro: 0.32 },
+  hablando: { p: [0, 255, 136], s: [0, 153, 255], giro: 0.12 },
+  listo: { p: [255, 225, 120], s: [0, 240, 255], giro: 0.1 },
+}
+
+// Color y energía actuales: se acercan al estado de forma suave en cada cuadro.
+const vivo = { p: [0, 240, 255] as RGB, s: [138, 43, 226] as RGB, energia: 0.1, rotY: 0, rotX: 0 }
+
+// Latido de "listo": dos pulsos seguidos cada 1,2 s, como un corazón.
+export function latido(): number {
+  const f = (Date.now() % 1200) / 1200
+  const pulso = (c: number) => Math.exp(-((f - c) ** 2) / 0.0018)
+  return 0.25 + 0.75 * Math.max(pulso(0.12), 0.7 * pulso(0.3))
+}
+
+export function avanzarAnimacion(est: EstadoOrbe, t: number) {
+  const pal = PALETAS[est]
+  const k = 0.12
+  for (let i = 0; i < 3; i++) {
+    vivo.p[i] = (vivo.p[i] ?? 0) + ((pal.p[i] ?? 0) - (vivo.p[i] ?? 0)) * k
+    vivo.s[i] = (vivo.s[i] ?? 0) + ((pal.s[i] ?? 0) - (vivo.s[i] ?? 0)) * k
+  }
+  const objetivo =
+    est === 'hablando' ? 0.45 + 0.55 * Math.abs(Math.sin(t * 0.55) * Math.sin(t * 0.19 + 1))
+    : est === 'pensando' ? 0.4 : est === 'listo' ? latido() : 0.1
+  vivo.energia += (objetivo - vivo.energia) * (est === 'listo' ? 0.6 : 0.3)
+  vivo.rotY += pal.giro
+  vivo.rotX += pal.giro * 0.35
+}
+
+const hex = (c: RGB, f = 1) =>
+  `#${c.map(v => Math.max(0, Math.min(255, Math.round(v * f))).toString(16).padStart(2, '0')).join('')}`
+
+// Un tramo de texto de un mismo color dentro de una línea del orbe.
+export type Tramo = { texto: string; color: string }
+
+// Un cuadro del orbe en braille, coloreado por capas como en la ventana:
+// cara trasera tenue, cara delantera brillante, partículas secundarias y anillos orbitales.
+export function dibujarOrbe(est: EstadoOrbe, t: number, cols: number, filas: number): Tramo[][] {
   const anchoPx = cols * 2
   const altoPx = filas * 4
-  const celdas = new Array<number>(cols * filas).fill(0)
-  const giro = est === 'pensando' ? 0.32 : est === 'hablando' ? 0.12 : 0.07
-  const rotY = t * giro
-  const rotX = t * giro * 0.35
-  const cY = Math.cos(rotY)
-  const sY = Math.sin(rotY)
-  const cX = Math.cos(rotX)
-  const sX = Math.sin(rotX)
-  // Radio en píxeles: los caracteres de terminal son el doble de altos que anchos,
-  // y braille ya compensa (2x4), así que el mismo radio en x e y se ve redondo.
-  const radio = Math.min(anchoPx / 2, altoPx / 2) * 0.86
-  const respira = 1 + 0.03 * Math.sin(t * 0.15)
-  for (const p of PARTICULAS) {
-    const onda = est === 'hablando' ? Math.sin(p.lat * 6 - t * 0.9) * 0.07 : 0
-    const pulso = est === 'pensando' ? 0.04 * Math.sin(t * 0.5) : 0
-    const r = respira + onda + pulso
+  const bits = new Array<number>(cols * filas).fill(0)
+  // Capa de cada celda: 0 vacío, 1 atrás, 2 secundaria, 3 adelante, 4 anillo.
+  const capa = new Array<number>(cols * filas).fill(0)
+  const e = vivo.energia
+  const cY = Math.cos(vivo.rotY), sY = Math.sin(vivo.rotY)
+  const cX = Math.cos(vivo.rotX), sX = Math.sin(vivo.rotX)
+  const radioMax = Math.min(anchoPx / 2, altoPx / 2)
+  const radio = radioMax * 0.7
+  const marcar = (px: number, py: number, c: number) => {
+    if (px < 0 || py < 0 || px >= anchoPx || py >= altoPx) return
+    const i = Math.floor(py / 4) * cols + Math.floor(px / 2)
+    bits[i] = (bits[i] ?? 0) | (BITS_BRAILLE[py % 4]?.[px % 2] ?? 0)
+    if (c > (capa[i] ?? 0)) capa[i] = c
+  }
+  const respira = 1 + 0.03 * Math.sin(t * 0.15) + e * 0.1
+  PARTICULAS.forEach((p, n) => {
+    const onda = est === 'hablando' ? Math.sin(p.lat * 6 - t * 0.9) * 0.06 * (0.5 + e) : 0
+    const r = respira + onda
     const x1 = p.x * cY - p.z * sY
     const z1 = p.z * cY + p.x * sY
     const y2 = p.y * cX - z1 * sX
     const z2 = z1 * cX + p.y * sX
-    // Solo la cara visible y un poco de la de atrás, para que se lea el volumen.
-    if (z2 > 0.35) continue
     const escala = 2.6 / (2.6 + z2)
     const px = Math.round(anchoPx / 2 + x1 * radio * r * escala)
     const py = Math.round(altoPx / 2 + y2 * radio * r * escala)
-    if (px < 0 || py < 0 || px >= anchoPx || py >= altoPx) continue
-    const celda = Math.floor(py / 4) * cols + Math.floor(px / 2)
-    celdas[celda] = (celdas[celda] ?? 0) | (BITS_BRAILLE[py % 4]?.[px % 2] ?? 0)
-  }
-  const lineas: string[] = []
-  for (let f = 0; f < filas; f++) {
-    let linea = ''
-    for (let c = 0; c < cols; c++) {
-      const bits = celdas[f * cols + c] ?? 0
-      linea += bits ? String.fromCharCode(0x2800 + bits) : ' '
+    marcar(px, py, z2 > 0.2 ? 1 : n % 4 === 0 ? 2 : 3)
+  })
+  // Anillos orbitales: arcos que giran rápido al pensar y crecen con la energía.
+  for (let a = 0; a < 3; a++) {
+    const rr = radioMax * (0.86 + a * 0.06 + e * 0.04)
+    const ini = t * (est === 'pensando' ? 0.25 : 0.05) * (a % 2 ? -1 : 1) + a * 2.1
+    const largo = est === 'pensando' ? Math.PI * 0.7 : Math.PI * (0.25 + e * 0.9)
+    const pasos = Math.round(rr * largo * 1.5)
+    for (let k = 0; k <= pasos; k++) {
+      const ang = ini + (largo * k) / pasos
+      marcar(Math.round(anchoPx / 2 + Math.cos(ang) * rr), Math.round(altoPx / 2 + Math.sin(ang) * rr * (0.94 - a * 0.04)), 4)
     }
-    lineas.push(linea)
+  }
+  const colores = ['', hex(vivo.p, 0.45), hex(vivo.s, 1.1), hex(vivo.p, 0.85 + e * 0.3), hex(vivo.s, 0.9 + e * 0.3)]
+  const lineas: Tramo[][] = []
+  for (let f = 0; f < filas; f++) {
+    const tramos: Tramo[] = []
+    for (let c = 0; c < cols; c++) {
+      const i = f * cols + c
+      const b = bits[i] ?? 0
+      const ch = b ? String.fromCharCode(0x2800 + b) : ' '
+      const color = b ? (colores[capa[i] ?? 0] ?? '') : ''
+      const ultimo = tramos[tramos.length - 1]
+      if (ultimo && (ultimo.color === color || ch === ' ')) ultimo.texto += ch
+      else tramos.push({ texto: ch, color })
+    }
+    lineas.push(tramos)
   }
   return lineas
 }
@@ -139,7 +195,7 @@ let vocesPiper: string[] = []
 // Hasta cuándo puede durar la lectura: si se pasa, el reloj del panel devuelve el orbe a reposo
 // aunque el proceso de audio no haya avisado (evita que quede pegado en "hablando").
 let hablandoHasta = 0
-// El destello de "listo" dura 1,8 s y luego vuelve a reposo.
+// El destello de "listo" dura 3,5 s y luego vuelve a reposo.
 let listoHasta = 0
 let vozPiper = 0
 
@@ -182,14 +238,13 @@ async function pararVoz($: EngineInterface) {
   hablandoHasta = 0
   try { await $.fs.write(archivoParar(), '1') } catch { /* sin ventana */ }
 }
-let ventanaIniciada = false
 
 // Cambia el estado en el panel y en la ventana (estado.json lo lee el servidor local).
 // `audio` le dice a la ventana qué WAV está sonando y desde cuándo, para que el orbe
 // lata con la voz real (la ventana lo analiza, no lo reproduce).
 async function ponerEstado($: EngineInterface, est: EstadoOrbe, audio?: { wav: string; inicio: number }) {
   await update($, estado, () => est)
-  if (est === 'listo') listoHasta = Date.now() + 1800
+  if (est === 'listo') listoHasta = Date.now() + 3500
   try {
     await $.fs.write(`${DIR_VENTANA}/estado.json`, JSON.stringify({ estado: est, t: Date.now(), ...audio }))
   } catch {
@@ -233,12 +288,28 @@ async function hablar($: EngineInterface, texto: string) {
   }
 }
 
+// Abre el orbe flotante (ventana transparente, siempre encima y arrastrable).
+// Corre aparte con PowerShell; si ya está abierto, la ventana nueva se cierra sola.
+async function abrirFlotante($: EngineInterface) {
+  await $.process.run(
+    [
+      'powershell',
+      '-NoProfile',
+      '-Command',
+      "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command','$c=[IO.File]::ReadAllText($env:ORBE_CS); Add-Type -TypeDefinition $c -ReferencedAssemblies System.Windows.Forms,System.Drawing; [OrbeFlotante]::Correr($env:ORBE_DIR)'",
+    ],
+    { env: { ORBE_CS: `${DIR_VENTANA}/OrbeFlotante.cs`, ORBE_DIR: DIR_VENTANA }, timeoutMs: 20000 },
+  )
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     DIR_VENTANA = `${$.plugin.root.replace(/\\/g, '/')}/ventana`
     // Tras una recarga del mod una lectura pudo quedar cortada: se parte en reposo.
     await ponerEstado($, 'reposo')
+    void abrirFlotante($).catch(() => undefined)
     await $.command.register({ name: 'orbe', description: 'Abre el panel con la esfera de voz' })
+    await $.command.register({ name: 'orbe-flotante', description: 'Abre el orbe flotante transparente (arrástralo; clic derecho para tamaño o cerrar)' })
     await $.command.register({ name: 'orbe-ventana', description: 'Abre el orbe grande en una ventana del navegador (reacciona a tu voz)' })
     await $.command.register({ name: 'voz', description: 'Activa o desactiva la lectura en voz alta de las respuestas' })
     await $.command.register({ name: 'voz-modelo', description: 'Cambia a la siguiente voz de Piper instalada en C:/piper/voces' })
@@ -246,7 +317,8 @@ export const register: Register = on => {
     void $.ui.open({ id: PANEL, title: 'Orbe' })
     // ~25 cuadros por segundo en la terminal (la ventana del navegador va a 60).
     $.clock.every(40, async () => {
-      await update($, cuadro, n => (n + 1) % 100000)
+      const n = await update($, cuadro, v => (v + 1) % 100000)
+      avanzarAnimacion(await read($, estado), n)
       if (Date.now() > hablandoHasta && (await read($, estado)) === 'hablando') {
         hablandoHasta = 0
         await ponerEstado($, 'reposo')
@@ -288,18 +360,39 @@ export const register: Register = on => {
     return next(e)
   })
 
+  on('command.run', { command: 'orbe-flotante' }, async $ => {
+    await ponerEstado($, await read($, estado))
+    await abrirFlotante($)
+    return { text: 'Orbe flotante abierto. Arrástralo donde quieras; clic derecho para cambiar el tamaño o cerrarlo.' }
+  })
+
+  // Al cerrar Claude Code, el orbe flotante se cierra solo.
+  on('session.end', async ($, e, next) => {
+    try {
+      await $.fs.write(`${DIR_VENTANA}/estado.json`, JSON.stringify({ estado: 'apagado', t: Date.now() }))
+    } catch {
+      // Sin carpeta: no hay orbe que cerrar.
+    }
+    return next(e)
+  })
+
   on('command.run', { command: 'orbe' }, async $ => {
     await $.ui.open({ id: PANEL, title: 'Orbe' })
     return { text: 'Orbe abierto.' }
   })
 
   on('command.run', { command: 'orbe-ventana' }, async $ => {
-    if (!ventanaIniciada) {
-      ventanaIniciada = true
-      // Servidor local (solo 127.0.0.1) que vive lo que dure la sesión.
-      $.process.spawn({ argv: ['node', `${DIR_VENTANA}/servidor.mjs`], env: { ORBE_PUERTO: String(PUERTO) } })
-      await $.clock.sleep(600)
-    }
+    // El servidor corre aparte (Start-Process), así sigue vivo aunque el mod se recargue.
+    // Si ya responde, no se lanza otro.
+    await $.process.run(
+      [
+        'powershell',
+        '-NoProfile',
+        '-Command',
+        "try { Invoke-WebRequest ('http://127.0.0.1:' + $env:ORBE_PUERTO + '/estado') -UseBasicParsing -TimeoutSec 2 | Out-Null } catch { Start-Process node -ArgumentList ('\"' + $env:ORBE_SERVIDOR + '\"') -WindowStyle Hidden; Start-Sleep -Milliseconds 900 }",
+      ],
+      { env: { ORBE_PUERTO: String(PUERTO), ORBE_SERVIDOR: `${DIR_VENTANA}/servidor.mjs` }, timeoutMs: 20000 },
+    )
     await ponerEstado($, await read($, estado))
     await $.process.run(['cmd', '/c', 'start', '', `http://127.0.0.1:${PUERTO}/`], { timeoutMs: 15000 })
     return { text: `Orbe abierto en el navegador (http://127.0.0.1:${PUERTO}). Activa el micrófono en la página para que reaccione a tu voz.` }
@@ -350,18 +443,20 @@ export const register: Register = on => {
     const est = await read($, estado)
     const t = await read($, cuadro)
     const voz = await read($, vozActiva)
-    // Tamaño según el espacio del panel: hasta 56 columnas y 22 filas.
-    const cols = Math.max(20, Math.min(56, (e.viewport?.columns ?? 44) - 4))
-    const filas = Math.max(9, Math.min(22, Math.round(cols * 0.42), (e.viewport?.rows ?? 26) - 5))
-    const color = est === 'pensando' ? 'magenta' : est === 'hablando' ? 'green' : est === 'listo' ? 'yellow' : 'cyan'
-    const etiqueta = est === 'pensando' ? 'Pensando…' : est === 'hablando' ? 'Hablando…' : est === 'listo' ? 'Listo' : 'En reposo · barra espaciadora para dictar'
+    // Tamaño según el espacio del panel: hasta 60 columnas y 24 filas.
+    const cols = Math.max(20, Math.min(60, (e.viewport?.columns ?? 44) - 4))
+    const filas = Math.max(9, Math.min(24, Math.round(cols * 0.42), (e.viewport?.rows ?? 26) - 5))
+    const color = hex(vivo.p, 1)
+    const etiqueta = est === 'pensando' ? ' PENSANDO ' : est === 'hablando' ? ' HABLANDO ' : est === 'listo' ? ' LISTO ' : ' EN REPOSO '
     return (
       <Box flexDirection="column" alignItems="center">
-        {dibujarOrbe(est, t, cols, filas).map(linea => (
-          <Text color={color}>{linea}</Text>
+        {dibujarOrbe(est, t, cols, filas).map(tramos => (
+          <Text>
+            {tramos.map(tr => (tr.color ? <Text color={tr.color}>{tr.texto}</Text> : tr.texto))}
+          </Text>
         ))}
-        <Text bold color={color}>{etiqueta}</Text>
-        <Text dimColor>{voz ? `Voz: ${vocesPiper[vozPiper]?.replace(/\.onnx$/, '') ?? vozEspanol ?? 'predeterminada'} · /voz silenciar · /repetir · /orbe-ventana` : 'Voz desactivada · /voz para activarla'}</Text>
+        <Text bold color="#0b0d14" backgroundColor={color}>{etiqueta}</Text>
+        <Text dimColor>{voz ? `Voz: ${vocesPiper[vozPiper]?.replace(/\.onnx$/, '') ?? vozEspanol ?? 'predeterminada'} · /voz · /repetir · /orbe-flotante` : 'Voz desactivada · /voz para activarla'}</Text>
       </Box>
     )
   })

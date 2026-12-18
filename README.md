@@ -1,6 +1,6 @@
 # Orbe de voz para Claude Code
 
-Un mod de Claude Code que muestra una esfera de partículas animada junto al chat y lee en voz alta cada respuesta de Claude, con una voz neuronal en español que funciona sin internet.
+Un mod de Claude Code que muestra una esfera de partículas animada junto al chat y flotando sobre el escritorio, y lee en voz alta cada respuesta de Claude, con una voz neuronal en español que funciona sin internet.
 
 - **Reposo:** gira lento y respira.
 - **Pensando:** gira rápido y late.
@@ -32,6 +32,7 @@ claude plugin install orbe-voz --marketplace clauban10-byte/orbe-voz
 ## Comandos
 
 - `/orbe`: abre el panel con la esfera.
+- `/orbe-flotante`: abre el orbe flotante, con fondo transparente y siempre encima. Se abre solo al iniciar Claude Code y se cierra al salir. Arrástralo con el mouse; con clic derecho cambias el tamaño o lo cierras.
 - `/orbe-ventana`: abre la esfera grande en el navegador (60 cuadros por segundo; con el micrófono activado, reacciona a tu voz). Solo escucha en `127.0.0.1`.
 - `/voz`: activa o silencia la lectura.
 - `/voz-modelo`: pasa a la siguiente voz de Piper instalada.
